@@ -98,36 +98,53 @@ def input_feed(sess):
             raise RuntimeError("unknown input %s" % name)
     return feed
 
-# ---- 2) real int8 quantization: MatMul + Conv + Gather ----
-from onnxruntime.quantization import quantize_dynamic, QuantType
+# ---- 2) static QDQ int8 with a tiny calibration set (dynamic Conv quant is not
+# runnable on the CPU EP: it emits ConvInteger, which ORT CPU does not implement).
+import numpy as np
+from onnxruntime.quantization import quantize_static, CalibrationDataReader, QuantFormat, QuantType
 
-def try_quant(tag, **kw):
-    out = os.path.join(OUT, "kemetone.int8.onnx")
-    try:
-        quantize_dynamic(folded, out, **kw)
-        mb = round(os.path.getsize(out) / 1048576, 1)
-        print("quantized[%s]" % tag, mb, "MB")
-        return out
-    except Exception as e:
-        print("quantize[%s] failed: %r" % (tag, str(e)[:160]))
-        if os.path.exists(out):
-            os.remove(out)
-        return None
+class Calib(CalibrationDataReader):
+    def __init__(self, n=6):
+        rng = np.random.default_rng(0)
+        self.items = []
+        for i in range(n):
+            ln = int(rng.integers(8, 40))
+            self.items.append({
+                "ids": rng.integers(1, 170, size=(1, ln)).astype(np.int64),
+                "style": rng.standard_normal((1, 256)).astype(np.float32),
+                "speed": np.array(1.0, dtype=np.float32),
+            })
+        self.i = 0
+    def get_next(self):
+        if self.i >= len(self.items):
+            return None
+        v = self.items[self.i]
+        self.i += 1
+        return v
 
-q_path = None
-for tag, kw in [
-    ("matmul+conv+gather", dict(weight_type=QuantType.QInt8, op_types_to_quantize=["MatMul", "Conv", "Gather"], per_channel=False)),
-    ("matmul+conv", dict(weight_type=QuantType.QInt8, op_types_to_quantize=["MatMul", "Conv"], per_channel=False)),
-    ("matmul", dict(weight_type=QuantType.QInt8, op_types_to_quantize=["MatMul"], per_channel=False)),
-]:
-    q_path = try_quant(tag, **kw)
-    if q_path and os.path.getsize(q_path) < 150 * 1048576:
-        break
-    if q_path:
-        print("still too big, trying a wider pass")
+q_path = os.path.join(OUT, "kemetone.int8.onnx")
+try:
+    quantize_static(folded, q_path, Calib(),
+                    quant_format=QuantFormat.QDQ, per_channel=False,
+                    activation_type=QuantType.QUInt8, weight_type=QuantType.QInt8)
+    print("quantized[qdq-static]", round(os.path.getsize(q_path) / 1048576, 1), "MB")
+except Exception as e:
+    print("quantize[qdq-static] failed: %r" % (str(e)[:200],))
+    q_path = None
+    if os.path.exists(os.path.join(OUT, "kemetone.int8.onnx")):
+        os.remove(os.path.join(OUT, "kemetone.int8.onnx"))
 
-if not q_path:
-    print("NO_QUANT: keeping fp32 only")
+# fp16 as a fallback size win only if it still speaks; verified by the caller
+fp16_path = os.path.join(OUT, "kemetone.fp16.onnx")
+try:
+    import onnx
+    from onnxconverter_common import float16
+    m16 = float16.convert_float_to_float16(onnx.load(onnx_path), keep_io_types=True)
+    onnx.save(m16, fp16_path)
+    print("fp16", round(os.path.getsize(fp16_path) / 1048576, 1), "MB (needs a listening check)")
+except Exception as e:
+    print("fp16 failed: %r" % (str(e)[:160],))
+    fp16_path = None
 
 # ---- 3) verify with the model's real input names ----
 def check(path, label):
