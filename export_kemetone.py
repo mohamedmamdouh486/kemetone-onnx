@@ -57,19 +57,47 @@ torch.onnx.export(
 )
 print("exported", round(os.path.getsize(onnx_path) / 1048576, 1), "MB in", round(time.time() - t0), "s")
 
-# quantize
+# quantize: Conv weights that come from weight_norm are not initializers, so the
+# default dynamic pass fails. Try the safe variants in order and never lose the fp32 file.
 from onnxruntime.quantization import quantize_dynamic, QuantType
-q_path = os.path.join(OUT, "kemetone.int8.onnx")
-quantize_dynamic(onnx_path, q_path, weight_type=QuantType.QInt8)
-print("quantized", round(os.path.getsize(q_path) / 1048576, 1), "MB")
 
-# verify: run both and compare
+def try_quant(tag, **kw):
+    out = os.path.join(OUT, "kemetone.int8.onnx")
+    try:
+        quantize_dynamic(onnx_path, out, **kw)
+        print("quantized[%s]" % tag, round(os.path.getsize(out) / 1048576, 1), "MB")
+        return out
+    except Exception as e:
+        print("quantize[%s] failed: %r" % (tag, str(e)[:160]))
+        if os.path.exists(out):
+            os.remove(out)
+        return None
+
+q_path = None
+for tag, kw in [
+    ("matmul", dict(weight_type=QuantType.QInt8, op_types_to_quantize=["MatMul"])),
+    ("matmul-perchannel-off", dict(weight_type=QuantType.QInt8, op_types_to_quantize=["MatMul"], per_channel=False)),
+    ("matmul-reduce-range", dict(weight_type=QuantType.QInt8, op_types_to_quantize=["MatMul"], per_channel=False, reduce_range=True)),
+]:
+    q_path = try_quant(tag, **kw)
+    if q_path:
+        break
+
+if not q_path:
+    print("NO_QUANT: keeping fp32 only")
+
+# verify whichever files exist
 import onnxruntime as ort
-so = ort.InferenceSession(q_path, providers=["CPUExecutionProvider"])
-a = so.run(None, {"ids": ids.numpy(), "style": style.numpy(), "speed": speed.numpy()})[0]
-print("onnx out", a.shape, "finite", bool(np.isfinite(a).all()))
-with torch.no_grad():
-    ref = w(ids, style, speed).numpy()
-n = min(ref.shape[-1], a.shape[-1])
-r = np.corrcoef(ref[0, 0, :n], a[0, 0, :n])[0, 1]
-print("correlation with pytorch: %.3f" % r)
+def check(path, label):
+    so = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+    a = so.run(None, {"ids": ids.numpy(), "style": style.numpy(), "speed": speed.numpy()})[0]
+    with torch.no_grad():
+        ref = w(ids, style, speed).numpy()
+    n = min(ref.shape[-1], a.shape[-1])
+    r = float(np.corrcoef(ref[0, 0, :n], a[0, 0, :n])[0, 1])
+    print("%s out %s finite %s correlation %.3f" % (label, a.shape, bool(np.isfinite(a).all()), r))
+
+check(onnx_path, "fp32")
+if q_path:
+    check(q_path, "int8")
+print("DONE files:", [f for f in sorted(os.listdir(OUT))])
