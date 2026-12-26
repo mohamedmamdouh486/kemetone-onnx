@@ -16,7 +16,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install kokoro onnx onnxruntime huggingface_hub soundfile
+          pip install kokoro onnx onnxruntime huggingface_hub soundfile onnxconverter-common
       - name: export
         env:
           OMP_NUM_THREADS: "1"
