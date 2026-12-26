@@ -57,15 +57,47 @@ torch.onnx.export(
 )
 print("exported", round(os.path.getsize(onnx_path) / 1048576, 1), "MB in", round(time.time() - t0), "s")
 
-# quantize: Conv weights that come from weight_norm are not initializers, so the
-# default dynamic pass fails. Try the safe variants in order and never lose the fp32 file.
+# ---- 1) fold weight_norm (Mul of two initializers) into real Conv weights ----
+# ORT's own graph optimizer constant-folds the whole graph, which turns
+# parametrizations.weight_g * weight_v into a plain initializer the quantizer accepts.
+import onnx
+import onnxruntime as ort
+
+folded = os.path.join(OUT, "kemetone.folded.onnx")
+try:
+    so = ort.SessionOptions()
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    so.optimized_model_filepath = folded
+    ort.InferenceSession(onnx_path, so, providers=["CPUExecutionProvider"])
+    print("folded", round(os.path.getsize(folded) / 1048576, 1), "MB")
+except Exception as e:
+    print("fold failed: %r" % (str(e)[:160],))
+    folded = onnx_path
+
+def input_feed(sess):
+    feed = {}
+    for i, inp in enumerate(sess.get_inputs()):
+        name = inp.name
+        low = name.lower()
+        if "id" in low or "token" in low:
+            feed[name] = ids.numpy()
+        elif "style" in low or "ref" in low or "voice" in low:
+            feed[name] = style.numpy()
+        elif "speed" in low or "rate" in low:
+            feed[name] = speed.numpy()
+        else:
+            raise RuntimeError("unknown input %s" % name)
+    return feed
+
+# ---- 2) real int8 quantization: MatMul + Conv + Gather ----
 from onnxruntime.quantization import quantize_dynamic, QuantType
 
 def try_quant(tag, **kw):
     out = os.path.join(OUT, "kemetone.int8.onnx")
     try:
-        quantize_dynamic(onnx_path, out, **kw)
-        print("quantized[%s]" % tag, round(os.path.getsize(out) / 1048576, 1), "MB")
+        quantize_dynamic(folded, out, **kw)
+        mb = round(os.path.getsize(out) / 1048576, 1)
+        print("quantized[%s]" % tag, mb, "MB")
         return out
     except Exception as e:
         print("quantize[%s] failed: %r" % (tag, str(e)[:160]))
@@ -75,29 +107,35 @@ def try_quant(tag, **kw):
 
 q_path = None
 for tag, kw in [
-    ("matmul", dict(weight_type=QuantType.QInt8, op_types_to_quantize=["MatMul"])),
-    ("matmul-perchannel-off", dict(weight_type=QuantType.QInt8, op_types_to_quantize=["MatMul"], per_channel=False)),
-    ("matmul-reduce-range", dict(weight_type=QuantType.QInt8, op_types_to_quantize=["MatMul"], per_channel=False, reduce_range=True)),
+    ("matmul+conv+gather", dict(weight_type=QuantType.QInt8, op_types_to_quantize=["MatMul", "Conv", "Gather"], per_channel=False)),
+    ("matmul+conv", dict(weight_type=QuantType.QInt8, op_types_to_quantize=["MatMul", "Conv"], per_channel=False)),
+    ("matmul", dict(weight_type=QuantType.QInt8, op_types_to_quantize=["MatMul"], per_channel=False)),
 ]:
     q_path = try_quant(tag, **kw)
-    if q_path:
+    if q_path and os.path.getsize(q_path) < 150 * 1048576:
         break
+    if q_path:
+        print("still too big, trying a wider pass")
 
 if not q_path:
     print("NO_QUANT: keeping fp32 only")
 
-# verify whichever files exist
-import onnxruntime as ort
+# ---- 3) verify with the model's real input names ----
 def check(path, label):
-    so = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
-    a = so.run(None, {"ids": ids.numpy(), "style": style.numpy(), "speed": speed.numpy()})[0]
-    with torch.no_grad():
-        ref = w(ids, style, speed).numpy()
-    n = min(ref.shape[-1], a.shape[-1])
-    r = float(np.corrcoef(ref[0, 0, :n], a[0, 0, :n])[0, 1])
-    print("%s out %s finite %s correlation %.3f" % (label, a.shape, bool(np.isfinite(a).all()), r))
+    try:
+        sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+        feed = input_feed(sess)
+        a = sess.run(None, feed)[0]
+        with torch.no_grad():
+            ref = w(ids, style, speed).numpy()
+        n = min(ref.shape[-1], a.shape[-1])
+        r = float(np.corrcoef(ref[0, 0, :n], a[0, 0, :n])[0, 1])
+        print("%s inputs=%s out=%s finite=%s correlation=%.3f" % (
+            label, [i.name for i in sess.get_inputs()], a.shape, bool(np.isfinite(a).all()), r))
+    except Exception as e:
+        print("%s CHECK_FAILED %r" % (label, str(e)[:200]))
 
 check(onnx_path, "fp32")
 if q_path:
     check(q_path, "int8")
-print("DONE files:", [f for f in sorted(os.listdir(OUT))])
+print("DONE files:", sorted(os.listdir(OUT)))
