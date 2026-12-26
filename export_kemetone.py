@@ -36,11 +36,14 @@ del sd
 gc.collect()
 
 class Wrap(torch.nn.Module):
+    """Export the token path, not KModel.forward: forward() takes a phoneme STRING,
+    so passing a tensor there silently drops the text and the graph loses its ids input."""
     def __init__(self, m):
         super().__init__()
         self.m = m
     def forward(self, ids, style, speed):
-        return self.m(ids, style, speed, return_output=True).audio.unsqueeze(0)
+        audio, _ = self.m.forward_with_tokens(ids, style, speed)
+        return audio.unsqueeze(0)
 
 w = Wrap(model).eval()
 ids = torch.randint(0, 100, (1, 16), dtype=torch.long)
@@ -52,10 +55,16 @@ t0 = time.time()
 torch.onnx.export(
     w, (ids, style, speed), onnx_path,
     input_names=["ids", "style", "speed"], output_names=["audio"],
-    dynamic_axes={"ids": {1: "n"}, "audio": {2: "t"}},
+    dynamic_axes={"ids": {1: "n"}, "audio": {1: "t"}},
     opset_version=17, do_constant_folding=False, dynamo=False,
 )
 print("exported", round(os.path.getsize(onnx_path) / 1048576, 1), "MB in", round(time.time() - t0), "s")
+import onnx as _onnx
+_g = _onnx.load(onnx_path)
+_ins = [i.name for i in _g.graph.input]
+print("graph inputs:", _ins)
+if "ids" not in _ins:
+    raise SystemExit("BAD_EXPORT: the graph has no ids input, the text path was dropped")
 
 # ---- 1) fold weight_norm (Mul of two initializers) into real Conv weights ----
 # ORT's own graph optimizer constant-folds the whole graph, which turns
