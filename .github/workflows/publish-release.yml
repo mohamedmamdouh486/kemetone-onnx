@@ -5,14 +5,18 @@ on:
       run_id:
         description: "Run id that produced the kemetone-onnx artifact"
         required: true
-        default: "51937334145"
+        default: "51938054462"
+      tag:
+        description: "Release tag to create or update"
+        required: true
+        default: "v1"
 permissions:
   contents: write
   actions: read
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: download artifact
         env:
@@ -20,8 +24,10 @@ jobs:
         run: |
           gh run download "${{ inputs.run_id }}" --repo "${{ github.repository }}" -n kemetone-onnx -D out
           ls -l out
-      - name: create release
+      - name: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create v1 out/kemetone.onnx out/kemetone.int8.onnx --repo "${{ github.repository }}" --title "KemeTone ONNX v1" --notes "ONNX export of Rabe3/kemetone (Apache-2.0): fp32 plus int8 dynamic-quantized, for on-device TTS."
+          TAG="${{ inputs.tag }}"
+          gh release view "$TAG" --repo "${{ github.repository }}" > /dev/null 2>&1 || gh release create "$TAG" --repo "${{ github.repository }}" --title "KemeTone ONNX" --notes "ONNX export of Rabe3/kemetone (Apache-2.0) for on-device TTS."
+          gh release upload "$TAG" out/*.onnx --repo "${{ github.repository }}" --clobber
